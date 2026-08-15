@@ -65,6 +65,8 @@ function isSupabaseStorageConfigured(config: StorageConfig): boolean {
 }
 
 async function loadProductsFromSupabase(config: StorageConfig): Promise<Product[]> {
+  await keepSupabaseProjectActive(config);
+
   const response = await supabaseFetch(config, objectUrl(config), {
     method: "GET"
   });
@@ -83,6 +85,19 @@ async function loadProductsFromSupabase(config: StorageConfig): Promise<Product[
 
   const parsed = await response.json() as Partial<StoredData> | Product[];
   return Array.isArray(parsed) ? parsed : parsed.products ?? [];
+}
+
+async function keepSupabaseProjectActive(config: StorageConfig): Promise<void> {
+  const response = await supabaseFetch(config, `${trimTrailingSlash(config.supabaseUrl!)}/rest/v1/buckets?select=id&limit=1`, {
+    method: "GET",
+    headers: {
+      "accept-profile": "storage"
+    }
+  });
+
+  if (!response.ok) {
+    console.warn(`Supabase database heartbeat failed: ${response.status}`);
+  }
 }
 
 async function saveProductsToSupabase(config: StorageConfig, products: Product[]): Promise<void> {
