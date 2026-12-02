@@ -19,4 +19,5 @@ export type Product = {
 export type StoredData = {
   updatedAt: string;
   products: Product[];
+  pending: Product[];
 };

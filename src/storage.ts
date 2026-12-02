@@ -1,5 +1,7 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
+import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import type { Product, StoredData } from "./types.ts";
 
 type StorageConfig = {
@@ -10,163 +12,116 @@ type StorageConfig = {
   supabaseStorageObject: string;
 };
 
-export async function loadStoredProducts(config: StorageConfig): Promise<Product[]> {
-  if (isSupabaseStorageConfigured(config)) {
-    return loadProductsFromSupabase(config);
+function parseState(parsed: unknown): StoredData {
+  if (Array.isArray(parsed)) return { updatedAt: "", products: parsed, pending: [] };
+  if (parsed === null || typeof parsed !== "object") throw new Error("Alert state is not a JSON object");
+  const { updatedAt, products, pending } = parsed as Partial<StoredData>;
+  if (!Array.isArray(products) || (pending !== undefined && !Array.isArray(pending))) {
+    throw new Error("Alert state has invalid products or pending data");
   }
-
-  return loadProducts(config.dataFile);
+  return { updatedAt: updatedAt ?? "", products, pending: pending ?? [] };
 }
 
-export async function saveStoredProducts(config: StorageConfig, products: Product[]): Promise<void> {
-  if (isSupabaseStorageConfigured(config)) {
-    await saveProductsToSupabase(config, products);
+export async function loadStoredState(config: StorageConfig): Promise<StoredData> {
+  if (!isSupabaseConfigured(config)) {
+    try {
+      return parseState(JSON.parse(await readFile(config.dataFile, "utf8")));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  } else {
+    // Do not fail the run on the optional database heartbeat.
+    try {
+      const status = await supabaseFetch(config, "heartbeat", `${baseUrl(config)}/rest/v1/buckets?select=id&limit=1`, {
+        method: "GET",
+        headers: { "accept-profile": "storage" }
+      }, 1);
+      if (!status.ok) console.warn(`Supabase database heartbeat failed: ${status.status}`);
+      await status.body?.cancel();
+    } catch (error) {
+      console.warn(error instanceof Error ? error.message : "Supabase heartbeat failed");
+    }
+    const response = await supabaseFetch(config, "state read", objectUrl(config), { method: "GET" });
+    if (response.ok) {
+      bucketReady.add(config);
+      return parseState(await response.json());
+    }
+    if (response.status !== 404 && !(response.status === 400 && (await response.text()).toLowerCase().includes("bucket not found"))) {
+      throw new Error(`Supabase state read failed: HTTP ${response.status}`);
+    }
+  }
+  return { updatedAt: "", products: [], pending: [] };
+}
+
+const bucketReady = new WeakSet<StorageConfig>();
+
+export async function saveStoredState(config: StorageConfig, products: Product[], pending: Product[]): Promise<void> {
+  const payload: StoredData = { updatedAt: new Date().toISOString(), products, pending };
+  const json = `${JSON.stringify(payload, null, 2)}\n`;
+  if (!isSupabaseConfigured(config)) {
+    await mkdir(dirname(config.dataFile), { recursive: true });
+    const temp = `${config.dataFile}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(temp, json, "utf8");
+      await rename(temp, config.dataFile);
+    } finally {
+      await rm(temp, { force: true });
+    }
     return;
   }
 
-  await saveProducts(config.dataFile, products);
-}
-
-export async function loadProducts(filePath: string): Promise<Product[]> {
-  try {
-    const raw = await readFile(filePath, "utf8");
-    const parsed = JSON.parse(raw) as Partial<StoredData> | Product[];
-    return Array.isArray(parsed) ? parsed : parsed.products ?? [];
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return [];
+  if (!bucketReady.has(config)) {
+    const response = await supabaseFetch(config, "bucket setup", `${baseUrl(config)}/storage/v1/bucket`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: config.supabaseStorageBucket, name: config.supabaseStorageBucket, public: false })
+    });
+    if (!response.ok && response.status !== 409 && !(response.status === 400 && (await response.text()).toLowerCase().includes("already"))) {
+      throw new Error(`Supabase bucket setup failed: HTTP ${response.status}`);
     }
-    throw error;
-  }
-}
-
-export async function saveProducts(filePath: string, products: Product[]): Promise<void> {
-  await mkdir(dirname(filePath), { recursive: true });
-  const payload: StoredData = {
-    updatedAt: new Date().toISOString(),
-    products
-  };
-  await writeFile(filePath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-}
-
-export function productKey(product: Pick<Product, "id" | "url">): string {
-  return product.id ? `id:${product.id}` : `url:${normalizeProductUrl(product.url)}`;
-}
-
-export function normalizeProductUrl(url: string): string {
-  const parsed = new URL(url);
-  parsed.hash = "";
-  parsed.searchParams.sort();
-  return parsed.toString();
-}
-
-function isSupabaseStorageConfigured(config: StorageConfig): boolean {
-  return Boolean(config.supabaseUrl && config.supabaseServiceRoleKey);
-}
-
-async function loadProductsFromSupabase(config: StorageConfig): Promise<Product[]> {
-  await keepSupabaseProjectActive(config);
-
-  const response = await supabaseFetch(config, objectUrl(config), {
-    method: "GET"
-  });
-
-  if (response.status === 404) {
-    return [];
+    bucketReady.add(config);
   }
 
-  if (!response.ok) {
-    const body = await response.text();
-    if (response.status === 400 && body.toLowerCase().includes("bucket not found")) {
-      return [];
-    }
-    throw new Error(`Supabase storage load failed: ${response.status} ${body}`);
-  }
-
-  const parsed = await response.json() as Partial<StoredData> | Product[];
-  return Array.isArray(parsed) ? parsed : parsed.products ?? [];
-}
-
-async function keepSupabaseProjectActive(config: StorageConfig): Promise<void> {
-  const response = await supabaseFetch(config, `${trimTrailingSlash(config.supabaseUrl!)}/rest/v1/buckets?select=id&limit=1`, {
-    method: "GET",
-    headers: {
-      "accept-profile": "storage"
-    }
-  });
-
-  if (!response.ok) {
-    console.warn(`Supabase database heartbeat failed: ${response.status}`);
-  }
-}
-
-async function saveProductsToSupabase(config: StorageConfig, products: Product[]): Promise<void> {
-  await ensureBucket(config);
-
-  const payload: StoredData = {
-    updatedAt: new Date().toISOString(),
-    products
-  };
-
-  const response = await supabaseFetch(config, objectUrl(config), {
+  const response = await supabaseFetch(config, "state write", objectUrl(config), {
     method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-upsert": "true"
-    },
-    body: JSON.stringify(payload, null, 2)
+    headers: { "content-type": "application/json", "x-upsert": "true" },
+    body: json
   });
-
-  if (!response.ok) {
-    throw new Error(`Supabase storage save failed: ${response.status} ${await response.text()}`);
-  }
+  if (!response.ok) throw new Error(`Supabase state write failed: HTTP ${response.status}`);
+  await response.body?.cancel().catch(() => undefined);
 }
 
-async function ensureBucket(config: StorageConfig): Promise<void> {
-  const response = await supabaseFetch(config, `${trimTrailingSlash(config.supabaseUrl!)}/storage/v1/bucket`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json"
-    },
-    body: JSON.stringify({
-      id: config.supabaseStorageBucket,
-      name: config.supabaseStorageBucket,
-      public: false
-    })
-  });
-
-  if (response.ok || response.status === 409) {
-    return;
+function isSupabaseConfigured(config: StorageConfig): boolean {
+  if (Boolean(config.supabaseUrl) !== Boolean(config.supabaseServiceRoleKey)) {
+    throw new Error("Both Supabase URL and service-role key must be configured");
   }
-
-  const body = await response.text();
-  if (response.status === 400 && body.toLowerCase().includes("already")) {
-    return;
-  }
-
-  throw new Error(`Supabase bucket setup failed: ${response.status} ${body}`);
+  return Boolean(config.supabaseUrl);
 }
 
-async function supabaseFetch(config: StorageConfig, url: string, init: RequestInit): Promise<Response> {
-  const key = config.supabaseServiceRoleKey;
-  if (!key) {
-    throw new Error("SUPABASE_SERVICE_ROLE_KEY is required");
-  }
-
-  return fetch(url, {
-    ...init,
-    headers: {
-      apikey: key,
-      authorization: `Bearer ${key}`,
-      ...init.headers
+async function supabaseFetch(config: StorageConfig, operation: string, url: string, init: RequestInit, attempts = 3): Promise<Response> {
+  const key = config.supabaseServiceRoleKey!;
+  for (let attempt = 1; ; attempt++) {
+    let response: Response | undefined;
+    try {
+      response = await fetch(url, {
+        ...init,
+        signal: AbortSignal.timeout(8000),
+        headers: { apikey: key, authorization: `Bearer ${key}`, ...init.headers }
+      });
+      if (attempt === attempts || !(response.status === 408 || response.status === 429 || response.status >= 500)) return response;
+    } catch (error) {
+      if (attempt === attempts) throw new Error(`Supabase ${operation} failed: ${error instanceof Error && error.name === "TimeoutError" ? "timeout" : "network error"}`);
     }
-  });
+    console.warn(`Supabase ${operation}: transient ${response ? `HTTP ${response.status}` : "network error"}, retrying (${attempt}/${attempts - 1})`);
+    await response?.body?.cancel().catch(() => undefined);
+    await delay(300 * 2 ** (attempt - 1));
+  }
+}
+
+function baseUrl(config: StorageConfig): string {
+  return config.supabaseUrl!.replace(/\/+$/, "");
 }
 
 function objectUrl(config: StorageConfig): string {
-  return `${trimTrailingSlash(config.supabaseUrl!)}/storage/v1/object/${encodeURIComponent(config.supabaseStorageBucket)}/${config.supabaseStorageObject.split("/").map(encodeURIComponent).join("/")}`;
-}
-
-function trimTrailingSlash(value: string): string {
-  return value.replace(/\/+$/, "");
+  return `${baseUrl(config)}/storage/v1/object/${encodeURIComponent(config.supabaseStorageBucket)}/${config.supabaseStorageObject.split("/").map(encodeURIComponent).join("/")}`;
 }

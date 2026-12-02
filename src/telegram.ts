@@ -1,43 +1,32 @@
 import type { Product } from "./types.ts";
 import { TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID } from "./config.ts";
 
-export async function sendCategoryNotifications(productsByCategory: Map<string, Product[]>): Promise<void> {
-  const token = TELEGRAM_BOT_TOKEN;
-  const chatId = TELEGRAM_CHAT_ID;
+export class TelegramRejection extends Error {
+  status: number;
 
-  if (!token || !chatId) {
-    throw new Error("TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are required");
-  }
-
-  for (const [category, products] of productsByCategory) {
-    if (products.length === 0) {
-      continue;
-    }
-
-    await sendTelegramMessage(token, chatId, `🥃 New ${category} Arrival`);
-
-    for (const product of products) {
-      if (!product.imageUrl) {
-        await sendTelegramMessage(token, chatId, formatProductMessage(product));
-        continue;
-      }
-
-      try {
-        await sendTelegramPhoto(token, chatId, product.imageUrl, formatProductMessage(product));
-      } catch (error) {
-        console.error(
-          `Telegram photo send failed for ${product.name}: ${error instanceof Error ? error.message : String(error)}`
-        );
-        await sendTelegramMessage(token, chatId, formatProductMessage(product));
-      }
-    }
+  constructor(method: string, status: number) {
+    super(`Telegram ${method} rejected: HTTP/API ${status}`);
+    this.status = status;
   }
 }
 
-export function formatCategoryMessage(category: string, products: Product[]): string {
-  const blocks = products.map(formatProductMessage);
+export async function sendProductNotification(product: Product): Promise<void> {
+  const token = TELEGRAM_BOT_TOKEN;
+  const chatId = TELEGRAM_CHAT_ID;
+  if (!token || !chatId) throw new Error("TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are required");
 
-  return [`🥃 New ${category} Arrival`, ...blocks].join("\n\n");
+  const text = `🥃 New ${product.category} Arrival\n\n${formatProductMessage(product)}`;
+  if (product.imageUrl && text.length <= 1024) {
+    try {
+      await sendTelegram(token, "sendPhoto", { chat_id: chatId, photo: product.imageUrl, caption: text });
+      return;
+    } catch (error) {
+      // Fall back only after a definitive media rejection, not an ambiguous timeout.
+      if (!(error instanceof TelegramRejection && error.status === 400)) throw error;
+      console.warn("Telegram photo rejected; trying a text alert.");
+    }
+  }
+  await sendTelegram(token, "sendMessage", { chat_id: chatId, disable_web_page_preview: true, text });
 }
 
 export function formatProductMessage(product: Product): string {
@@ -49,40 +38,31 @@ export function formatProductMessage(product: Product): string {
   ].join("\n");
 }
 
-async function sendTelegramMessage(token: string, chatId: string, text: string): Promise<void> {
-  const response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json"
-    },
-    body: JSON.stringify({
-      chat_id: chatId,
-      disable_web_page_preview: true,
-      text
-    })
-  });
-
-  if (!response.ok) {
-    const body = await response.text();
-    throw new Error(`Telegram send failed: ${response.status} ${body}`);
+async function sendTelegram(token: string, method: "sendMessage" | "sendPhoto", payload: object): Promise<void> {
+  let response: Response;
+  try {
+    response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+      method: "POST",
+      signal: AbortSignal.timeout(8000),
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+  } catch (error) {
+    const reason = error instanceof Error && error.name === "TimeoutError" ? "timeout" : "network error";
+    throw new Error(`Telegram ${method} failed: ${reason}; delivery unconfirmed`);
   }
-}
-
-async function sendTelegramPhoto(token: string, chatId: string, photoUrl: string, caption: string): Promise<void> {
-  const response = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json"
-    },
-    body: JSON.stringify({
-      chat_id: chatId,
-      photo: photoUrl,
-      caption
-    })
-  });
-
   if (!response.ok) {
-    const body = await response.text();
-    throw new Error(`Telegram photo send failed: ${response.status} ${body}`);
+    await response.body?.cancel().catch(() => undefined);
+    throw new TelegramRejection(method, response.status);
+  }
+  let result: { ok?: boolean; error_code?: number; result?: { message_id?: number } };
+  try {
+    result = await response.json() as typeof result;
+  } catch {
+    throw new Error(`Telegram ${method} returned unreadable JSON; delivery unconfirmed`);
+  }
+  if (result?.ok === false) throw new TelegramRejection(method, result.error_code ?? response.status);
+  if (result?.ok !== true || !Number.isInteger(result.result?.message_id)) {
+    throw new Error(`Telegram ${method} did not confirm a message ID; delivery unconfirmed`);
   }
 }
