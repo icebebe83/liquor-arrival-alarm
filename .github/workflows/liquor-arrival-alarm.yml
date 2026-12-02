@@ -2,17 +2,36 @@ name: Liquor Arrival Alarm
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
   schedule:
     # GitHub Actions uses UTC. These entries map to 03:07 through 12:07 KST.
     - cron: "7 18,19,20,21,22,23 * * *"
     - cron: "7 0,1,2,3 * * *"
 
 concurrency:
-  group: liquor-arrival-alarm
+  group: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'liquor-arrival-alarm' || format('liquor-arrival-check-{0}', github.run_id) }}
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm test
+
   check-new-arrivals:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: validate
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -32,4 +51,11 @@ jobs:
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           SUPABASE_STORAGE_BUCKET: liquor-alarm
           SUPABASE_STORAGE_OBJECT: products.json
-        run: npm start
+        run: |
+          for required in TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID SUPABASE_URL SUPABASE_SERVICE_ROLE_KEY; do
+            if [[ -z "${!required}" ]]; then
+              echo "::error::Missing required Actions secret: $required"
+              exit 1
+            fi
+          done
+          npm start
