@@ -21,6 +21,7 @@ type ShopifyResponse = {
 
 export async function collectShopifySource(source: WatchSource): Promise<Product[]> {
   const response = await fetch(source.productsJsonUrl, {
+    signal: AbortSignal.timeout(15000),
     headers: {
       "accept": "application/json",
       "accept-language": "en-US,en;q=0.9",
