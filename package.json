@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "test": "node --experimental-strip-types --test test/alert.test.mjs",
     "start": "node --experimental-strip-types src/index.ts",
     "check": "node --experimental-strip-types src/index.ts --dry-run",
     "baseline": "node --experimental-strip-types src/index.ts --baseline",
